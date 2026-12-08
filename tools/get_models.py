@@ -12,10 +12,13 @@ Base logits for KLD (door 1) are NOT here: the GV shares that file (≈ 620 MB f
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import os
 import subprocess
 import sys
+import threading
+import time
 import urllib.request
 from pathlib import Path
 
@@ -46,28 +49,91 @@ def sha256(p: Path) -> str:
     return h.hexdigest()
 
 
-def fetch(name: str) -> Path:
+CHUNK = 16 * 1024 * 1024
+
+
+def fetch(name: str, jobs: int = 12) -> Path:
     repo, size, digest = FILES[name]
-    out, part = DEST / name, DEST / (name + ".part")
+    out, part, done_file = DEST / name, DEST / (name + ".part"), DEST / (name + ".part.done")
     if out.exists() and out.stat().st_size == size:
         print(f"✓ {name} đã có")
         return out
-    have = part.stat().st_size if part.exists() else 0
-    req = urllib.request.Request(HF.format(repo=repo, file=name), headers={"Range": f"bytes={have}-"} if have else {})
-    print(f"↓ {name} ({size / 1e9:.2f} GB){' tiếp từ ' + f'{have / 1e9:.2f} GB' if have else ''}")
-    with urllib.request.urlopen(req, timeout=60) as r, open(part, "ab" if have else "wb") as f:
-        got = have
-        while chunk := r.read(1 << 20):
-            f.write(chunk)
-            got += len(chunk)
-            print(f"\r  {got / size * 100:5.1f} %", end="", flush=True)
-    print()
+    url = HF.format(repo=repo, file=name)
+    n_chunks = (size + CHUNK - 1) // CHUNK
+    done: set[int] = set()
+    if part.exists() and not done_file.exists():
+        # Legacy sequential .part file: keep full chunks already written
+        have_full = min(part.stat().st_size, size) // CHUNK
+        done = set(range(have_full))
+    elif part.exists() and done_file.exists():
+        done = {int(x) for x in done_file.read_text(encoding="utf-8").split() if x.isdigit()}
+    with open(part, "r+b" if part.exists() else "wb") as f:
+        f.truncate(size)
+    if done:
+        done_file.write_text("\n".join(str(i) for i in sorted(done)) + "\n", encoding="utf-8")
+
+    todo = [i for i in range(n_chunks) if i not in done]
+    have_bytes = sum(min(CHUNK, size - i * CHUNK) for i in done)
+    print(f"↓ {name} ({size / 1e9:.2f} GB, {jobs} luồng){' tiếp từ ' + f'{have_bytes / 1e9:.2f} GB' if have_bytes else ''}", flush=True)
+
+    lock = threading.Lock()
+    got = have_bytes
+    last_pct = -1
+    t0 = time.monotonic()
+
+    def pull_chunk(idx: int) -> None:
+        nonlocal got, last_pct
+        start = idx * CHUNK
+        end = min(size, start + CHUNK) - 1
+        want = end - start + 1
+        last_err: Exception | None = None
+        for attempt in range(6):
+            try:
+                req = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}", "User-Agent": "lab22-get-models/1.0"})
+                buf = bytearray()
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    if r.status != 206 and not (start == 0 and end == size - 1 and r.status == 200):
+                        raise IOError(f"HTTP {r.status} cho Range {start}-{end}")
+                    while len(buf) < want:
+                        blk = r.read(min(1 << 20, want - len(buf)))
+                        if not blk:
+                            break
+                        buf.extend(blk)
+                if len(buf) != want:
+                    raise IOError(f"thiếu dữ liệu chunk {idx}: {len(buf)}/{want} byte")
+                with lock:
+                    with open(part, "r+b") as pf:
+                        pf.seek(start)
+                        pf.write(buf)
+                    with open(done_file, "a", encoding="utf-8") as df:
+                        df.write(f"{idx}\n")
+                    got += want
+                    pct = int(got * 100 // size)
+                    if pct > last_pct:
+                        last_pct = pct
+                        dt = max(0.001, time.monotonic() - t0)
+                        mb_s = (got - have_bytes) / 1e6 / dt
+                        print(f"  {pct:3d}% ({got / 1e9:.2f}/{size / 1e9:.2f} GB · {mb_s:.1f} MB/s)", flush=True)
+                return
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                time.sleep(min(10, 1.5 ** attempt))
+        raise RuntimeError(f"Chunk {idx} lỗi sau 6 lần thử: {last_err}")
+
+    if todo:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
+            futs = [ex.submit(pull_chunk, i) for i in todo]
+            for fut in concurrent.futures.as_completed(futs):
+                fut.result()
+
     print("  kiểm sha256 …", end="", flush=True)
     if sha256(part) != digest:
-        part.unlink()
+        part.unlink(missing_ok=True)
+        done_file.unlink(missing_ok=True)
         raise SystemExit(f"\n✗ {name}: sha256 không khớp, đã xoá file. Chạy lại lệnh.")
-    part.rename(out)
-    print(" khớp")
+    done_file.unlink(missing_ok=True)
+    part.replace(out)
+    print(" khớp", flush=True)
     return out
 
 
@@ -85,6 +151,7 @@ def quantize_smoke(bf16: Path) -> None:
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tier", choices=list(TIERS))
+    ap.add_argument("--jobs", type=int, default=12, help="số luồng tải song song (mặc định 12)")
     ap.add_argument("--list", action="store_true")
     a = ap.parse_args()
     if a.list or not a.tier:
@@ -92,7 +159,7 @@ def main():
             print(f"{t:6} " + ", ".join(f"{n} ({FILES[n][1] / 1e9:.2f} GB)" for n in names))
         return
     DEST.mkdir(parents=True, exist_ok=True)
-    paths = [fetch(n) for n in TIERS[a.tier]]
+    paths = [fetch(n, jobs=a.jobs) for n in TIERS[a.tier]]
     if a.tier == "smoke":
         quantize_smoke(paths[0])
     print(f"Xong. Model ở {DEST}")

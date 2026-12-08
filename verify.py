@@ -141,6 +141,8 @@ def check_report(kv, po, qu, sw) -> None:
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     kv, po, qu, sw = (load(n) for n in ("kv.json", "prompt_order.json", "quant.json", "sweep.json"))
     for d, f in ((kv, check_kv), (po, check_prompt), (qu, check_quant), (sw, check_sweep)):
         if d is not None:

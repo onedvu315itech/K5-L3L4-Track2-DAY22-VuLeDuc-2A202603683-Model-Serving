@@ -11,6 +11,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 RESULTS = ROOT / "results"
 SUBMISSION = ROOT / "submission"
 MODELS = Path(os.environ.get("N22_MODELS", ROOT / "models"))
@@ -37,6 +39,11 @@ def machine() -> dict:
                 info["gpu"] = gpu.stdout.strip().splitlines()[0]
         else:
             info["chip"] = platform.processor()
+            if os.name == "nt":
+                import ctypes
+                mem_kb = ctypes.c_ulonglong()
+                if ctypes.windll.kernel32.GetPhysicallyInstalledSystemMemory(ctypes.byref(mem_kb)):
+                    info["ram_gb"] = round(mem_kb.value / 2**20)
     except Exception:  # noqa: BLE001 - metadata is best effort
         pass
     return info
@@ -51,7 +58,9 @@ def save(name: str, data: dict) -> Path:
     p = RESULTS / name
     text = json.dumps(data, ensure_ascii=False, indent=1)
     # results/ gets committed: write the lab folder as "." and the home folder as "~", so no username leaks.
-    text = text.replace(json.dumps(str(ROOT))[1:-1] + "/", "").replace(json.dumps(str(Path.home()))[1:-1], "~")
+    root_esc = json.dumps(str(ROOT))[1:-1]
+    sep_esc = json.dumps(os.sep)[1:-1]
+    text = text.replace(root_esc + sep_esc, "").replace(root_esc + "/", "").replace(json.dumps(str(Path.home()))[1:-1], "~")
     p.write_text(text, encoding="utf-8")
     print(f"→ {p.relative_to(ROOT)}")
     return p

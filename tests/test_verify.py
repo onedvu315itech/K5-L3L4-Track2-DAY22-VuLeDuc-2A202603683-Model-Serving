@@ -21,7 +21,7 @@ def run(tmp: Path, report: str, edit=None) -> tuple[int, str]:
     (tmp / "submission" / "REPORT.md").write_text(report, encoding="utf-8")
     if edit:
         edit(tmp)
-    p = subprocess.run([sys.executable, str(tmp / "verify.py")], capture_output=True, text=True)
+    p = subprocess.run([sys.executable, str(tmp / "verify.py")], capture_output=True, text=True, encoding="utf-8")
     return p.returncode, p.stdout
 
 

@@ -1,6 +1,6 @@
 {
- "max_mean_kld": null,
- "min_same_top_pct": null,
- "max_vi_drop_pts": null,
- "why": ""
+ "max_mean_kld": 0.05,
+ "min_same_top_pct": 90,
+ "max_vi_drop_pts": 5,
+ "why": "Trợ lý Vận hành LogiX-VN cần tra cứu mã đơn, biển số, giờ giao và cộng tải trọng chính xác bằng tiếng Việt, nên yêu cầu phân phối gần bản gốc (mean KLD ≤ 0.05, trùng top-1 ≥ 90%) và tụt tối đa 5 điểm % (≤ 1–2/30 câu) trên bộ task nghiệp vụ tiếng Việt."
 }
